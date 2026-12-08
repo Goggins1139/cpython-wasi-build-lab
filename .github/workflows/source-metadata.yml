@@ -1,0 +1,158 @@
+
+name: Public source metadata
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: public-source-metadata
+  cancel-in-progress: false
+
+jobs:
+  metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Inspect pinned source dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          import re
+          import urllib.request
+
+          ROOT = "WebAssembly/wasi-sdk"
+          SHA = "d2bea01edcc46f731156a817f710cdd9fc9c1c19"
+
+          EXPECTED = {
+              "src/llvm-project": "llvm/llvm-project",
+              "src/wasi-libc": "WebAssembly/wasi-libc",
+              "src/config": None,
+          }
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def valid_sha(value):
+              return isinstance(value, str) and bool(
+                  re.fullmatch(r"[0-9a-f]{40}", value)
+              )
+
+          def get(path):
+              request = urllib.request.Request(
+                  "https://api.github.com/" + path,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "public-source-metadata",
+                  },
+              )
+              with urllib.request.urlopen(
+                  request, timeout=30
+              ) as response:
+                  raw = response.read(16000001)
+
+              require(
+                  len(raw) <= 16000000,
+                  "Response exceeds size limit",
+              )
+              return json.loads(raw)
+
+          def emit(label, value):
+              print(label, json.dumps(
+                  value, ensure_ascii=True, sort_keys=True
+              ))
+
+          def inspect_commit(repo, sha):
+              data = get(f"repos/{repo}/commits/{sha}")
+
+              require(
+                  data["sha"] == sha,
+                  "Commit identity mismatch",
+              )
+
+              commit = data["commit"]
+              tree = commit["tree"]["sha"]
+
+              require(valid_sha(tree), "Invalid tree SHA")
+
+              verification = commit.get("verification") or {}
+
+              emit("COMMIT_METADATA", {
+                  "repository": repo,
+                  "sha": sha,
+                  "tree": tree,
+                  "verified": verification.get("verified"),
+                  "reason": verification.get("reason"),
+                  "verified_at": verification.get("verified_at"),
+              })
+
+              return tree
+
+          tree_sha = inspect_commit(ROOT, SHA)
+
+          data = get(
+              f"repos/{ROOT}/git/trees/{tree_sha}?recursive=1"
+          )
+
+          require(
+              data["sha"] == tree_sha,
+              "Tree identity mismatch",
+          )
+          require(
+              data.get("truncated") is False,
+              "Incomplete tree",
+          )
+
+          entries = data["tree"]
+          paths = [entry["path"] for entry in entries]
+
+          require(
+              len(paths) == len(set(paths)),
+              "Duplicate paths",
+          )
+
+          links = {
+              entry["path"]: entry
+              for entry in entries
+              if entry["mode"] == "160000"
+          }
+
+          emit("GITLINKS", links)
+
+          require(
+              set(links) == set(EXPECTED),
+              "Unexpected or missing submodules",
+          )
+
+          for path, repo in sorted(EXPECTED.items()):
+              entry = links[path]
+
+              require(
+                  entry["type"] == "commit",
+                  "Invalid gitlink type",
+              )
+              require(
+                  valid_sha(entry["sha"]),
+                  "Invalid submodule SHA",
+              )
+
+              emit("DEPENDENCY_LOCK", {
+                  "path": path,
+                  "repository": repo,
+                  "sha": entry["sha"],
+                  "mode": entry["mode"],
+              })
+
+              if repo is not None:
+                  inspect_commit(repo, entry["sha"])
+              else:
+                  print("GNU_CONFIG_SIGNATURE_PENDING")
+
+          print("SOURCE_DEPENDENCY_LOCK_COMPLETED")
+          PY
