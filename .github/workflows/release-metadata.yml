@@ -1,0 +1,39 @@
+name: Public release metadata
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: public-release-metadata
+  cancel-in-progress: false
+jobs:
+  metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Query official public release metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import urllib.request
+          targets = (
+              ("WebAssembly/wasi-sdk", "wasi-sdk-24"),
+              ("bytecodealliance/wasmtime", "v51.0.1"),
+          )
+          for repo, tag in targets:
+              url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+              req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "public-release-metadata"})
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  raw = response.read(4_000_001)
+              if len(raw) > 4_000_000:
+                  raise RuntimeError("Metadata exceeds size limit")
+              data = json.loads(raw)
+              if data["tag_name"] != tag or data["draft"] or data["prerelease"]:
+                  raise RuntimeError("Unexpected release identity or status")
+              assets = data["assets"]
+              if not assets or len({a["name"] for a in assets}) != len(assets):
+                  raise RuntimeError("Missing or duplicate assets")
+              print(json.dumps({"repository": repo, "tag": tag, "release_id": data["id"], "assets": [{k: a.get(k) for k in ("id", "name", "size", "digest")} for a in assets]}, ensure_ascii=True))
+          print("METADATA_QUERY_COMPLETED")
+          PY
